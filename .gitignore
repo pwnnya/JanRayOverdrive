@@ -1,0 +1,26 @@
+# Build directories
+build/
+build-*/
+cmake-build-*/
+out/
+
+# IDE & OS files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.xcuserstate
+*.xcodeproj/
+*.xcworkspace/
+
+# Compiled artifacts
+*.component/
+*.vst3/
+*.app/
+*.exe
+*.dll
+*.dylib
+*.a
+*.o
+*.obj
+*.zip

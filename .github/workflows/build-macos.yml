@@ -1,0 +1,123 @@
+name: Build macOS Universal AU (Logic Pro)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-macos-au:
+    name: macOS Universal Binary (arm64 + x86_64) AU / VST3 / Standalone
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show toolchain versions
+        run: |
+          sw_vers
+          xcodebuild -version
+          cmake --version
+
+      - name: Configure CMake (Universal Binary arm64 + x86_64)
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="11.0" \
+            -DJANRAY_BUILD_TESTS=ON
+
+      - name: Build AU, VST3, Standalone, and DSP Tests
+        run: |
+          cmake --build build --config Release --parallel \
+            --target JanRayOverdrive_AU JanRayOverdrive_VST3 JanRayOverdrive_Standalone JanRayDSPTests
+
+      - name: Run C++ Circuit DSP Verification Suite
+        run: |
+          ctest --test-dir build -C Release --output-on-failure
+
+      - name: Locate built bundles and verify Universal Binary slices
+        id: bundles
+        run: |
+          AU_PATH=$(find build -type d -name "*.component" | head -n 1)
+          VST3_PATH=$(find build -type d -name "*.vst3" | head -n 1)
+          APP_PATH=$(find build -type d -name "*.app" | head -n 1)
+
+          echo "AU_PATH=${AU_PATH}"
+          echo "VST3_PATH=${VST3_PATH}"
+          echo "APP_PATH=${APP_PATH}"
+
+          if [ -z "${AU_PATH}" ]; then
+            echo "ERROR: .component bundle not found!"
+            exit 1
+          fi
+
+          AU_BIN="${AU_PATH}/Contents/MacOS/$(basename "${AU_PATH}" .component)"
+          lipo -info "${AU_BIN}"
+          lipo -info "${AU_BIN}" | grep -q "arm64"
+          lipo -info "${AU_BIN}" | grep -q "x86_64"
+
+          echo "au_path=${AU_PATH}" >> "$GITHUB_OUTPUT"
+          echo "vst3_path=${VST3_PATH}" >> "$GITHUB_OUTPUT"
+          echo "app_path=${APP_PATH}" >> "$GITHUB_OUTPUT"
+
+      - name: Ad-hoc Code Sign Universal Binaries
+        run: |
+          codesign --force --deep --sign - "${{ steps.bundles.outputs.au_path }}"
+          codesign --verify --deep --strict --verbose=2 "${{ steps.bundles.outputs.au_path }}"
+
+          if [ -n "${{ steps.bundles.outputs.vst3_path }}" ]; then
+            codesign --force --deep --sign - "${{ steps.bundles.outputs.vst3_path }}"
+          fi
+          if [ -n "${{ steps.bundles.outputs.app_path }}" ]; then
+            codesign --force --deep --sign - "${{ steps.bundles.outputs.app_path }}"
+          fi
+
+      - name: Install AU and Validate for Apple Logic Pro (auval)
+        run: |
+          mkdir -p "${HOME}/Library/Audio/Plug-Ins/Components"
+          rm -rf "${HOME}/Library/Audio/Plug-Ins/Components/$(basename "${{ steps.bundles.outputs.au_path }}")"
+          cp -R "${{ steps.bundles.outputs.au_path }}" "${HOME}/Library/Audio/Plug-Ins/Components/"
+
+          # Refresh CoreAudio component registry so auval immediately discovers the new AU
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+
+          # Strict Apple Audio Unit validation (Effect: aufx, Plugin: JRay, Manufacturer: XgqA)
+          auval -v aufx JRay XgqA
+
+      - name: Package .component Artifact (Ready for ~/Library/Audio/Plug-Ins/Components/)
+        run: |
+          mkdir -p dist/au-only dist/all-formats
+          cp -R "${{ steps.bundles.outputs.au_path }}" dist/au-only/
+          cp -R "${{ steps.bundles.outputs.au_path }}" dist/all-formats/
+          if [ -n "${{ steps.bundles.outputs.vst3_path }}" ]; then
+            cp -R "${{ steps.bundles.outputs.vst3_path }}" dist/all-formats/
+          fi
+          if [ -n "${{ steps.bundles.outputs.app_path }}" ]; then
+            cp -R "${{ steps.bundles.outputs.app_path }}" dist/all-formats/
+          fi
+
+          # Use ditto so macOS bundle symlinks, permissions, and code signatures are preserved
+          ditto -c -k --sequesterRsrc dist/au-only dist/JanRayOverdrive-macOS-Universal-AU.zip
+          ditto -c -k --sequesterRsrc dist/all-formats dist/JanRayOverdrive-macOS-Universal-AllFormats.zip
+          ls -lh dist/*.zip
+
+      - name: Upload Packaged AU .component Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JanRayOverdrive-macOS-Universal-AU
+          path: dist/JanRayOverdrive-macOS-Universal-AU.zip
+          if-no-files-found: error
+
+      - name: Upload All Formats (AU + VST3 + Standalone) Zip Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: JanRayOverdrive-macOS-Universal-AllFormats
+          path: dist/JanRayOverdrive-macOS-Universal-AllFormats.zip
+          if-no-files-found: warn
